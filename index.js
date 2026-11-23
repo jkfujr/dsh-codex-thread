@@ -1253,20 +1253,20 @@ function waitTool() {
         timeoutMs: {
           type: 'integer',
           minimum: 1000,
-          maximum: 120000,
-          description: 'Total wait, capped at 120s; defaults to 12000. Waiting longer than that is almost always better expressed as other work followed by another call.',
+          maximum: 600000,
+          description: 'Optional. Omit it and the window is sized from this session\'s own turn history: short for activity/message (default 12s), and for turn-complete the median recent turn length times 1.5. Passing one caps activity/message at 120s and turn-complete at 600s.',
         },
         settleMs: { type: 'integer', minimum: 0, maximum: 600000, description: 'Idle time after new activity before returning in turn-complete mode; defaults to 0.' },
       },
       required: ['thread'],
       additionalProperties: false,
     },
-    timeoutMs: 180000,
+    timeoutMs: 660000,
     output: TEXT_OUTPUT,
     async execute(args, exec) {
       const { id } = await requireThread(args?.thread)
       const until = args?.until === 'message' || args?.until === 'turn-complete' ? args.until : 'activity'
-      const total = Math.min(Math.max(Number(args?.timeoutMs ?? 12000) || 12000, 1000), 120000)
+      const requestedMs = Number.isInteger(args?.timeoutMs) && args.timeoutMs > 0 ? args.timeoutMs : undefined
       const settle = Math.min(Math.max(Number(args?.settleMs ?? 0) || 0, 0), 600000)
       const from = Number.isInteger(args?.fromOffset) && args.fromOffset >= 0 ? args.fromOffset : undefined
       const fromSegment = typeof args?.fromSegment === 'string' && args.fromSegment.trim() ? args.fromSegment.trim() : undefined
@@ -1275,6 +1275,10 @@ function waitTool() {
       let rollout = activeRollout(id)
       if (!rollout) throw new Error(`codex-thread: thread ${id} has no recorded rollout under ${sessionsRoot()}.`)
       let segmentName = basename(rollout)
+
+      // The window is sized from this session's own turn history, not a fixed number.
+      const history = await inspectThread(id, rollout)
+      const { total, typical } = planWait(until, turnDurations(history.records), requestedMs)
       let offset = from
       let activityAt
       let state = 'idle'
@@ -1355,9 +1359,13 @@ function waitTool() {
             : messages.length > 0
               ? 'returned on new activity'
               : 'timed out'
+      const historyLine = typical
+        ? `  window:  ${total} ms${cancelled ? '' : ` (from this session: recent turns run ~${Math.round(typical / 1000)}s)`}`
+        : `  window:  ${total} ms (no finished turn in the read window yet, so this is the fallback)`
       const header = [
         `Thread ${id}: ${info.state.state}${info.state.at ? ` (last turn boundary ${clockOf(info.state.at)})` : ''}`,
         `  waited:  ${elapsed} ms — ${reason}`,
+        historyLine,
         `  segment: ${info.segment}${rolled ? ' (the offset belonged to an older segment; this one was read from its start)' : ''}`,
         `  from:    ${offset} → ${segment.end} of ${info.size} bytes${lossy ? ' (truncated)' : ''}`,
       ]
@@ -1371,11 +1379,12 @@ function waitTool() {
         : ['', `New messages (${messages.length}):`, ...messages.map((message, index) =>
           `${index + 1}. [${message.kind === 'user' ? 'user' : 'codex'} ${clockOf(message.at)}] ${clip(message.text, 4000)}`)]
       const activity = tools.length === 0 ? [] : ['', `Tool calls: ${tools.join(', ')}`]
-      // Say what to do next, so a short wait does not turn into another immediate wait.
-      // The offset must travel with its segment; passing it alone can address the wrong file.
+      // State the next wait from data, so callers stop hand-rolling polling loops with a
+      // hardcoded deadline. The offset must travel with its segment.
+      const suggestedWaitMs = suggestWait(until, typical, elapsed, idle)
       const next = idle
         ? `Done. Next call: fromSegment "${info.segment}", fromOffset ${segment.end}.`
-        : `Still working. Do other work now, then call codex_thread_wait again with fromSegment "${info.segment}", fromOffset ${segment.end}${until === 'turn-complete' ? '' : ', or use until:"turn-complete" if nothing else is pending'}.`
+        : `Still working. Do other work now, then call codex_thread_wait again with fromSegment "${info.segment}", fromOffset ${segment.end}, timeoutMs ${suggestedWaitMs}${until === 'turn-complete' ? '.' : ', or until:"turn-complete" to wait for the end in one call.'}`
       return {
         text: [...header, ...body, ...activity, '', next].join('\n'),
         threadId: id,
@@ -1388,6 +1397,9 @@ function waitTool() {
         followedSegments: followed,
         reason,
         elapsedMs: elapsed,
+        windowMs: total,
+        typicalTurnMs: typical,
+        suggestedWaitMs,
         nextSegment: info.segment,
         nextOffset: segment.end,
         lossy,
@@ -1516,6 +1528,57 @@ function reviewTool() {
   }
 }
 
+/** How long the recent turns actually took, so a wait can be sized from data. */
+function turnDurations(records) {
+  const out = []
+  let start
+  for (const record of records) {
+    if (record.kind === 'start') start = record.at
+    else if (record.kind === 'done') {
+      if (start) {
+        const ms = Date.parse(record.at) - Date.parse(start)
+        if (Number.isFinite(ms) && ms > 1000) out.push(ms)
+      }
+      start = undefined
+    }
+  }
+  return out
+}
+
+function medianOf(list) {
+  if (list.length === 0) return undefined
+  const sorted = [...list].sort((a, b) => a - b)
+  return sorted[Math.floor(sorted.length / 2)]
+}
+
+const clampMs = (value, min, max) => Math.min(Math.max(Math.round(value), min), max)
+
+/**
+ * Size a wait from the session's own history instead of a hardcoded number.
+ *
+ * Waiting for activity is cheap, so a short window is right. Waiting for a whole turn to
+ * finish is the opposite: sizing that by hand is what pushed callers into writing their own
+ * polling loops. The turn-complete window is derived from how long turns have actually taken.
+ */
+function planWait(until, durations, requestedMs) {
+  const typical = medianOf(durations.slice(-5))
+  if (until !== 'turn-complete') {
+    const cap = Math.min(requestedMs ?? 12000, 120000)
+    return { total: clampMs(cap, 1000, 120000), typical }
+  }
+  const fallback = typical ? clampMs(typical * 1.5, 60000, 600000) : 180000
+  return { total: clampMs(requestedMs ?? fallback, 1000, 600000), typical }
+}
+
+/** What to pass as timeoutMs next time, based on how this wait and recent turns went. */
+function suggestWait(until, typical, elapsedMs, idle) {
+  if (until !== 'turn-complete') {
+    return idle ? 15000 : clampMs(Math.max(elapsedMs * 2, 15000), 15000, 120000)
+  }
+  const base = typical ?? Math.max(elapsedMs, 30000)
+  return clampMs(base * 1.5, 30000, 600000)
+}
+
 function cancelTool() {
   return {
     name: 'codex_thread_cancel',
@@ -1596,7 +1659,8 @@ export function apply(ctx) {
         '`codex_thread_send` never blocks: it returns while Codex is still working. Treat it as handing work to a colleague, not as a request you must sit through.',
         '1. Split first. Decide what Codex owns (the part that needs its context, model, or tools) and what you can do yourself: read code, run the project\'s build/tests/lint to get a baseline, write fixtures, skeletons, or tests, and gather the facts Codex will need.',
         '2. Do your share immediately after sending. Two things can then happen at once. Keep a short list of what you finished.',
-        '3. Collect only when you need it: `codex_thread_wait` with the returned `fromOffset`, and only when nothing else can proceed. Never wait in a loop, and never pass a long timeout as a way to avoid thinking about what else to do.',
+        '3. Collect only when you need it: `codex_thread_wait` with the returned `fromOffset` and `fromSegment`, and only when nothing else can proceed. Never wait in a loop, and never pass a long timeout as a way to avoid thinking about what else to do.',
+        '   The wait window is sized from the session\'s own turn history, so omit `timeoutMs`. To collect a whole turn in one call use `until: "turn-complete"` — that is what makes a hand-written `Get-Content` polling loop with a fixed deadline unnecessary.',
         '4. Review before delivering. `codex_thread_review` sends the merged result back to Codex for an independent review while you keep working.',
         'Waiting with nothing to do is the failure mode this plugin exists to avoid: one long `codex_thread_wait` occupies a whole model step and produces nothing.',
       ].join('\n'),
