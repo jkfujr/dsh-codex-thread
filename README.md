@@ -106,6 +106,8 @@ low → medium → high → xhigh → max → ultra
 ## 读取侧
 
 - 索引：`$CODEX_HOME/session_index.jsonl`（默认 `~/.codex`），取 id、标题、更新时间。
+- 分段：Codex 不会永远追加同一个文件，重新进入会话时会开新段 `<id>_<段id>.jsonl`，而主文件的 mtime 可能冻在创建时刻。插件按 **mtime 最新**选活动段，`read` / `wait` / `send` 全部跟它；结果里的 `segment:` 会写明是哪一段（`1 of N`）。
+- 偏移：`fromOffset` / `nextOffset` 是**活动段**的字节偏移。跨段时旧偏移无效，`wait` 会自动从头读并标 `rolled`，而不是报“无增长”。
 - 正文：按**字节区间**读 rollout `jsonl`，默认只读末尾 256 KiB；`wait` 只从 `fromOffset` 往后读，最多 2 MiB。不整文件重扫，也不会和正在写的 Codex 抢锁。
 - 解析：`session_meta`（cwd、CLI 版本、来源）、`turn_context`（cwd、模型、effort）、`response_item/message`（user/assistant，跳过注入的上下文块）、`function_call`/`custom_tool_call`、`event_msg` 的 `task_started`/`task_complete`（判断当前是否在跑）。
 

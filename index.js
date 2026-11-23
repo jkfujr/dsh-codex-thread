@@ -14,7 +14,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync, promises as fsp, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, basename, join } from 'node:path'
 import * as zlib from 'node:zlib'
 
 export const name = 'codex-thread'
@@ -298,8 +298,22 @@ function rolloutEntries(threadId) {
   return rolloutMap().get(threadId) ?? []
 }
 
+/**
+ * The file the thread is writing to right now.
+ *
+ * Codex does not append to one rollout forever: when a session is revisited it starts a new
+ * segment (`<id>_<segmentId>.jsonl`), and the original file's mtime can stay frozen at
+ * creation. Picking the rank-0 file therefore made every reader follow the oldest segment
+ * while Codex wrote into a newer one — the session looked stalled. Newest write decides.
+ */
+function activeRollout(threadId) {
+  const entries = rolloutEntries(threadId)
+  if (entries.length === 0) return undefined
+  return [...entries].sort((a, b) => (b.mtimeMs - a.mtimeMs) || (a.rank - b.rank))[0].path
+}
+
 function rolloutOf(threadId) {
-  return rolloutEntries(threadId)[0]?.path
+  return activeRollout(threadId)
 }
 
 /**
@@ -575,17 +589,28 @@ const STALE_TURN_MS = 15 * 60 * 1000
 async function inspectThread(id, rollout) {
   const stats = await fsp.stat(rollout)
   const size = await fileSize(rollout)
+  const siblings = siblingRollouts(id)
   const [head, tail] = await Promise.all([
     readBytes(rollout, 0, 64 * 1024),
     readBytes(rollout, Math.max(0, size - TAIL_BYTES), TAIL_BYTES),
   ])
   const headRecords = parseRollout(head.text)
-  const records = parseRollout(tail.text)
+  let records = parseRollout(tail.text)
 
-  // Live state must consider every file of the thread. A continued session writes later
-  // turns into a sibling rollout, and the original file's mtime can stay frozen at
-  // creation, so neither one alone is trustworthy.
-  const siblings = siblingRollouts(id)
+  // A freshly started segment holds only the newest turn. Reach back into the previous one
+  // so "recent messages" still span the conversation instead of one turn.
+  if (records.filter((record) => record.kind === 'user' || record.kind === 'assistant').length < 3) {
+    const previous = siblings.find((entry) => entry.path !== rollout)
+    if (previous) {
+      try {
+        const previousSize = await fileSize(previous.path)
+        const chunk = await readBytes(previous.path, Math.max(0, previousSize - TAIL_BYTES), TAIL_BYTES)
+        records = [...parseRollout(chunk.text), ...records]
+      } catch {}
+    }
+  }
+
+  // Live state must consider every file of the thread, not just this segment.
   const newestMs = Math.max(stats.mtimeMs, ...siblings.map((entry) => entry.mtimeMs))
   let state = { state: 'idle', at: '' }
   let sawBoundary = false
@@ -613,6 +638,7 @@ async function inspectThread(id, rollout) {
     id,
     rollout,
     siblingCount: siblings.length,
+    segment: basename(rollout),
     size,
     updatedMs: newestMs,
     context: contextOf([...headRecords, ...records]),
@@ -982,6 +1008,7 @@ function readTool() {
         `  origin:   ${info.context.originator ?? '(unknown)'}${info.context.cli ? ` / cli ${info.context.cli}` : ''}`,
         `  state:    ${info.state.state}${info.state.inferred ? ' (inferred from the rollout write time; no turn boundary in the read window)' : info.state.stale ? ' (a turn start has no completion in this rollout)' : info.state.at ? ` (last turn boundary ${clockOf(info.state.at)})` : ''}`,
         `  rollout:  ${rollout}`,
+        `  segment:  ${info.segment}${info.siblingCount > 1 ? ` (1 of ${info.siblingCount}; the newest write wins, so this follows the live one)` : ''}`,
         `  updated:  ${new Date(info.updatedMs).toLocaleString('sv-SE', { hour12: false })}`,
         `  size:     ${info.size} bytes${info.tailTruncated ? `, reading the last ${TAIL_BYTES} bytes` : ''}`,
       ]
@@ -1227,6 +1254,16 @@ function waitTool() {
       let state = 'idle'
       let lossy = false
       let cancelled = false
+      // An offset from an older segment cannot address the active one. Reading from the top
+      // of the current segment is better than silently reporting no growth.
+      let rolled = false
+      if (offset !== undefined) {
+        const currentSize = await fileSize(rollout)
+        if (offset > currentSize) {
+          offset = 0
+          rolled = true
+        }
+      }
 
       for (;;) {
         if (exec?.signal?.aborted) {
@@ -1271,6 +1308,7 @@ function waitTool() {
       const header = [
         `Thread ${id}: ${info.state.state}${info.state.at ? ` (last turn boundary ${clockOf(info.state.at)})` : ''}`,
         `  waited:  ${elapsed} ms — ${reason}`,
+        `  segment: ${info.segment}${rolled ? ' (offset belonged to an older segment; read from its start)' : ''}`,
         `  from:    ${offset} → ${segment.end} of ${info.size} bytes${lossy ? ' (truncated)' : ''}`,
       ]
       if (turn) header.push(`  task:    ${turn.taskId}${idle ? ' (turn finished)' : ` ${turn.status}`}`)
@@ -1290,6 +1328,8 @@ function waitTool() {
         idle,
         cancelled,
         until,
+        segment: info.segment,
+        rolled,
         reason,
         elapsedMs: elapsed,
         nextOffset: segment.end,
