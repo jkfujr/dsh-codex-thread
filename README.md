@@ -13,7 +13,7 @@
 | `codex_thread_read` | 读一个会话：工作目录、模型、当前轮次状态、最近消息、工具活动，并返回 `nextOffset` |
 | `codex_thread_send` | 向会话下发指令并继续它；返回交付方式 `turn` 或 `queued` 与 `fromOffset`；`model` 等仅 `turn` 路径生效 |
 | `codex_thread_review` | 把合并后的结果交回 Codex 做**独立审查**，立即返回，DSH 继续干活 |
-| `codex_thread_wait` | 短窗收集进度：默认 12s、上限 120s，`until` 三档，超时会给下一步 |
+| `codex_thread_wait` | 短窗收集进度：默认 12s、上限 120s，`until` 三档，超时会给下一步；`fromSegment` + `fromOffset` 成对传入，切段自动重置 |
 | `codex_thread_cancel` | 取消**本进程**发起的那一轮；Codex 应用自己跑的轮次需在 Codex 里中断 |
 
 新会话建好后就是普通会话：`codex_thread_read` / `send` / `wait` / `cancel` 都认这个 id，所以「开新会话 → 派活 → 跟进 → 继续追问」是同一条闭环。
@@ -107,7 +107,9 @@ low → medium → high → xhigh → max → ultra
 
 - 索引：`$CODEX_HOME/session_index.jsonl`（默认 `~/.codex`），取 id、标题、更新时间。
 - 分段：Codex 不会永远追加同一个文件，重新进入会话时会开新段 `<id>_<段id>.jsonl`，而主文件的 mtime 可能冻在创建时刻。插件按 **mtime 最新**选活动段，`read` / `wait` / `send` 全部跟它；结果里的 `segment:` 会写明是哪一段（`1 of N`）。
-- 偏移：`fromOffset` / `nextOffset` 是**活动段**的字节偏移。跨段时旧偏移无效，`wait` 会自动从头读并标 `rolled`，而不是报“无增长”。
+- 偏移：`fromOffset` / `nextOffset` 是**活动段内**的字节偏移，**只在产生它的那一段里有意义**。所以两者总是成对返回：`segment` / `nextSegment` + `nextOffset`。
+- 切段：`wait` 同时用两条线索判断小段切换——调用方传的 `fromSegment` 与当前活动段不一致，或偏移已超出当前段大小。命中即从新段开头重读并标 `rolled: true`，绝不静默跳过新段开头。等待期间也会周期性重查活动段（2s 节流，避开 store 缓存），不会一直守着旧文件到超时。
+- 局限（诚实说明）：**只传 `fromOffset` 不传 `fromSegment` 时无法判断是否切段**，此时仅保留「偏移 > 段大小」兜底，并在结果里打印 `warning:`。要可靠，请原样回传 `segment`。
 - 正文：按**字节区间**读 rollout `jsonl`，默认只读末尾 256 KiB；`wait` 只从 `fromOffset` 往后读，最多 2 MiB。不整文件重扫，也不会和正在写的 Codex 抢锁。
 - 解析：`session_meta`（cwd、CLI 版本、来源）、`turn_context`（cwd、模型、effort）、`response_item/message`（user/assistant，跳过注入的上下文块）、`function_call`/`custom_tool_call`、`event_msg` 的 `task_started`/`task_complete`（判断当前是否在跑）。
 

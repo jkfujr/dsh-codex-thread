@@ -30,6 +30,9 @@ const WRITER_CONFLICT = /already has an active writer/i
 // the thread, and blocks without a word when another process holds it.
 const ACK_MS = 8000
 const POLL_MS = 700
+// A wait re-checks which segment is live; the check walks the session store, so keep it
+// well below the poll rate while still noticing a rollover inside a short wait.
+const SEGMENT_RESCAN_MS = 2000
 
 const TEXT_OUTPUT = Object.freeze({
   schema: {
@@ -236,6 +239,11 @@ function readSessionIndex() {
 
 let rolloutCache = { at: 0, byId: new Map() }
 
+/** Force the next lookup to rescan the store; a cache window would hide a new segment. */
+function invalidateRolloutMap() {
+  rolloutCache = { at: 0, byId: new Map() }
+}
+
 /**
  * Codex names a rollout `rollout-<timestamp>-<threadId>.jsonl`. Older sessions are
  * stored compressed (`.jsonl.zst`), and a continued session gets a second id appended
@@ -294,7 +302,7 @@ function rolloutEntries(threadId) {
   const hit = rolloutMap().get(threadId)
   if (hit) return hit
   // A session created moments ago may predate the cached scan; miss once, then rescan.
-  rolloutCache = { at: 0, byId: new Map() }
+  invalidateRolloutMap()
   return rolloutMap().get(threadId) ?? []
 }
 
@@ -306,7 +314,8 @@ function rolloutEntries(threadId) {
  * creation. Picking the rank-0 file therefore made every reader follow the oldest segment
  * while Codex wrote into a newer one — the session looked stalled. Newest write decides.
  */
-function activeRollout(threadId) {
+function activeRollout(threadId, { fresh = false } = {}) {
+  if (fresh) invalidateRolloutMap()
   const entries = rolloutEntries(threadId)
   if (entries.length === 0) return undefined
   return [...entries].sort((a, b) => (b.mtimeMs - a.mtimeMs) || (a.rank - b.rank))[0].path
@@ -327,7 +336,7 @@ function siblingRollouts(threadId) {
 
 /** Drop cached store indexes after creating a session so the new rollout resolves immediately. */
 function resetThreadCaches() {
-  rolloutCache = { at: 0, byId: new Map() }
+  invalidateRolloutMap()
   indexCache = { at: 0, threads: [] }
 }
 
@@ -1025,6 +1034,8 @@ function readTool() {
         state: info.state.state,
         cwd: info.context.cwd,
         model: info.context.model,
+        segment: info.segment,
+        nextSegment: info.segment,
         nextOffset: info.size,
         messages: messages.map((message) => ({ role: message.kind, at: message.at, text: message.text })),
       }
@@ -1093,6 +1104,7 @@ function sendTool() {
           threadId: id,
           delivery: 'none',
           taskId: live.taskId,
+          segment: info.segment,
           fromOffset,
         }
       }
@@ -1124,6 +1136,7 @@ function sendTool() {
               threadId: id,
               delivery: 'queued',
               modelApplied: false,
+              segment: info.segment,
               fromOffset,
             }
           }
@@ -1137,6 +1150,7 @@ function sendTool() {
             ].join('\n'),
             threadId: id,
             delivery: 'unacknowledged',
+            segment: info.segment,
             fromOffset,
           }
         }
@@ -1158,6 +1172,7 @@ function sendTool() {
             delivery: 'turn',
             model: selection.model,
             taskId: turn.taskId,
+            segment: info.segment,
             fromOffset,
           }
         }
@@ -1179,6 +1194,7 @@ function sendTool() {
             threadId: id,
             delivery: 'queued',
             modelApplied: false,
+            segment: info.segment,
             fromOffset,
           }
         }
@@ -1204,6 +1220,7 @@ function sendTool() {
         threadId: id,
         delivery: 'queued',
         modelApplied: false,
+        segment: info.segment,
         fromOffset,
       }
     },
@@ -1222,7 +1239,11 @@ function waitTool() {
         fromOffset: {
           type: 'integer',
           minimum: 0,
-          description: 'Byte offset returned by codex_thread_read or codex_thread_send; omit to wait only for the next turn boundary.',
+          description: 'Byte offset returned by codex_thread_read or codex_thread_send; omit to wait only for the next turn boundary. Always pair it with `fromSegment`, because an offset only means something inside the segment that produced it.',
+        },
+        fromSegment: {
+          type: 'string',
+          description: 'The `segment` value returned with that offset. When the session has moved to a newer segment, the offset is ignored and the new segment is read from its start.',
         },
         until: {
           type: 'string',
@@ -1243,33 +1264,62 @@ function waitTool() {
     timeoutMs: 180000,
     output: TEXT_OUTPUT,
     async execute(args, exec) {
-      const { id, rollout } = await requireThread(args?.thread)
+      const { id } = await requireThread(args?.thread)
       const until = args?.until === 'message' || args?.until === 'turn-complete' ? args.until : 'activity'
       const total = Math.min(Math.max(Number(args?.timeoutMs ?? 12000) || 12000, 1000), 120000)
       const settle = Math.min(Math.max(Number(args?.settleMs ?? 0) || 0, 0), 600000)
       const from = Number.isInteger(args?.fromOffset) && args.fromOffset >= 0 ? args.fromOffset : undefined
+      const fromSegment = typeof args?.fromSegment === 'string' && args.fromSegment.trim() ? args.fromSegment.trim() : undefined
       const start = Date.now()
+
+      let rollout = activeRollout(id)
+      if (!rollout) throw new Error(`codex-thread: thread ${id} has no recorded rollout under ${sessionsRoot()}.`)
+      let segmentName = basename(rollout)
       let offset = from
       let activityAt
       let state = 'idle'
       let lossy = false
       let cancelled = false
-      // An offset from an older segment cannot address the active one. Reading from the top
-      // of the current segment is better than silently reporting no growth.
+      // An offset only addresses the segment that produced it. Detect a rollover two ways:
+      // the caller told us which segment it read (`fromSegment`), or the offset no longer
+      // fits the file. Either way the new segment is read from its start and flagged, because
+      // a rollover that is not flagged silently drops the head of the new segment.
       let rolled = false
-      if (offset !== undefined) {
-        const currentSize = await fileSize(rollout)
-        if (offset > currentSize) {
+      if (from !== undefined) {
+        if (fromSegment && fromSegment !== segmentName) {
+          offset = 0
+          rolled = true
+        } else if (from > (await fileSize(rollout))) {
           offset = 0
           rolled = true
         }
       }
+      const followed = []
+      let lastScan = 0
+      if (fromSegment && fromSegment !== segmentName) followed.push(segmentName)
 
       for (;;) {
         if (exec?.signal?.aborted) {
           cancelled = true
           break
         }
+
+        // The session can move to a new segment mid-wait. Re-check the active segment rather
+        // than waiting on a file Codex has stopped writing; the store cache would hide it.
+        // Rescanning is a directory walk, so throttle it well below the poll interval.
+        const active = Date.now() - lastScan >= SEGMENT_RESCAN_MS
+          ? activeRollout(id, { fresh: true })
+          : activeRollout(id)
+        if (Date.now() - lastScan >= SEGMENT_RESCAN_MS) lastScan = Date.now()
+        if (active && active !== rollout) {
+          rollout = active
+          segmentName = basename(rollout)
+          offset = 0
+          rolled = true
+          activityAt = undefined
+          followed.push(segmentName)
+        }
+
         const info = await inspectThread(id, rollout)
         state = info.state.state
         if (offset === undefined) offset = info.size
@@ -1308,9 +1358,13 @@ function waitTool() {
       const header = [
         `Thread ${id}: ${info.state.state}${info.state.at ? ` (last turn boundary ${clockOf(info.state.at)})` : ''}`,
         `  waited:  ${elapsed} ms — ${reason}`,
-        `  segment: ${info.segment}${rolled ? ' (offset belonged to an older segment; read from its start)' : ''}`,
+        `  segment: ${info.segment}${rolled ? ' (the offset belonged to an older segment; this one was read from its start)' : ''}`,
         `  from:    ${offset} → ${segment.end} of ${info.size} bytes${lossy ? ' (truncated)' : ''}`,
       ]
+      if (followed.length > 1) header.push(`  followed: ${followed.length} segments: ${followed.join(' → ')}`)
+      if (from !== undefined && !fromSegment) {
+        header.push('  warning: no fromSegment was given, so a rollover cannot be detected; pass the segment with its offset.')
+      }
       if (turn) header.push(`  task:    ${turn.taskId}${idle ? ' (turn finished)' : ` ${turn.status}`}`)
       const body = messages.length === 0
         ? ['', 'No new user or assistant messages in that range.']
@@ -1318,9 +1372,10 @@ function waitTool() {
           `${index + 1}. [${message.kind === 'user' ? 'user' : 'codex'} ${clockOf(message.at)}] ${clip(message.text, 4000)}`)]
       const activity = tools.length === 0 ? [] : ['', `Tool calls: ${tools.join(', ')}`]
       // Say what to do next, so a short wait does not turn into another immediate wait.
+      // The offset must travel with its segment; passing it alone can address the wrong file.
       const next = idle
-        ? `Done. nextOffset is ${segment.end}; the next turn starts a new range.`
-        : `Still working. Do other work now, then call codex_thread_wait again with fromOffset ${segment.end}${until === 'turn-complete' ? '' : ', or use until:"turn-complete" if nothing else is pending'}.`
+        ? `Done. Next call: fromSegment "${info.segment}", fromOffset ${segment.end}.`
+        : `Still working. Do other work now, then call codex_thread_wait again with fromSegment "${info.segment}", fromOffset ${segment.end}${until === 'turn-complete' ? '' : ', or use until:"turn-complete" if nothing else is pending'}.`
       return {
         text: [...header, ...body, ...activity, '', next].join('\n'),
         threadId: id,
@@ -1330,8 +1385,10 @@ function waitTool() {
         until,
         segment: info.segment,
         rolled,
+        followedSegments: followed,
         reason,
         elapsedMs: elapsed,
+        nextSegment: info.segment,
         nextOffset: segment.end,
         lossy,
         messages: messages.map((message) => ({ role: message.kind, at: message.at, text: message.text })),
@@ -1387,6 +1444,7 @@ function reviewTool() {
           threadId: id,
           delivery: 'none',
           taskId: live.taskId,
+          segment: info.segment,
           fromOffset,
         }
       }
@@ -1423,6 +1481,7 @@ function reviewTool() {
           delivery: 'turn',
           taskId: turn.taskId,
           focus,
+          segment: info.segment,
           fromOffset,
         }
       }
@@ -1447,6 +1506,7 @@ function reviewTool() {
           delivery: 'queued',
           queueId: queued.queueId,
           focus,
+          segment: info.segment,
           fromOffset,
         }
       }
