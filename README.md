@@ -110,7 +110,7 @@ low → medium → high → xhigh → max → ultra
 - 偏移：`fromOffset` / `nextOffset` 是**活动段内**的字节偏移，**只在产生它的那一段里有意义**。所以两者总是成对返回：`segment` / `nextSegment` + `nextOffset`。
 - 切段：`wait` 同时用两条线索判断小段切换——调用方传的 `fromSegment` 与当前活动段不一致，或偏移已超出当前段大小。命中即从新段开头重读并标 `rolled: true`，绝不静默跳过新段开头。等待期间也会周期性重查活动段（2s 节流，避开 store 缓存），不会一直守着旧文件到超时。
 - 等待窗口：**不传 `timeoutMs`**，窗口由该会话自己的回合历史决定——`activity` / `message` 用短窗（默认 12s），`turn-complete` 用「最近几轮的中位耗时 × 1.5」。结果里的 `window:` 会写明窗口多少、依据是什么；`suggestedWaitMs` 给出下次该填多少。显式传值仍然生效，但按模式夹取（`activity` 上限 120s、`turn-complete` 上限 600s）。
-- 一次收完：要等「这一轮 Codex 跑完」，用 `until: "turn-complete"` 一次调用即可——它看到 `task_complete` 立即返回，不会等满窗口。**不要手写 `Get-Content` 轮询脚本 + 固定死线**，那既慢（轮询间隔被固定成几十秒到几分钟）又容易盯错文件。
+- 一次收完：要等「这一轮 Codex 跑完」，用 `until: "turn-complete"` 一次调用即可——它看到 `task_complete` 立即返回，不会等满窗口。**如果根本没有回合在跑**，它确认约 5 秒后直接返回并说明「没有在跑的东西」，不会把整个窗口睡满再谎报 `turn finished`。**不要手写 `Get-Content` 轮询脚本 + 固定死线**，那既慢（轮询间隔被固定成几十秒到几分钟）又容易盯错文件。
 - 局限（诚实说明）：**只传 `fromOffset` 不传 `fromSegment` 时无法判断是否切段**，此时仅保留「偏移 > 段大小」兜底，并在结果里打印 `warning:`。要可靠，请原样回传 `segment`。
 - 正文：按**字节区间**读 rollout `jsonl`，默认只读末尾 256 KiB；`wait` 只从 `fromOffset` 往后读，最多 2 MiB。不整文件重扫，也不会和正在写的 Codex 抢锁。
 - 解析：`session_meta`（cwd、CLI 版本、来源）、`turn_context`（cwd、模型、effort）、`response_item/message`（user/assistant，跳过注入的上下文块）、`function_call`/`custom_tool_call`、`event_msg` 的 `task_started`/`task_complete`（判断当前是否在跑）。

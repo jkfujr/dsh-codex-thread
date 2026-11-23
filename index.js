@@ -33,6 +33,9 @@ const POLL_MS = 700
 // A wait re-checks which segment is live; the check walks the session store, so keep it
 // well below the poll rate while still noticing a rollover inside a short wait.
 const SEGMENT_RESCAN_MS = 2000
+// How long an idle session with no new bytes must stay that way before a turn-complete wait
+// concludes there is nothing to wait for. Without this the wait holds its whole window.
+const IDLE_CONFIRM_MS = 5000
 
 const TEXT_OUTPUT = Object.freeze({
   schema: {
@@ -1300,6 +1303,8 @@ function waitTool() {
       }
       const followed = []
       let lastScan = 0
+      let idleSince
+      let stoppedIdle = false
       if (fromSegment && fromSegment !== segmentName) followed.push(segmentName)
 
       for (;;) {
@@ -1330,12 +1335,23 @@ function waitTool() {
         const grew = info.size > offset
         if (grew) activityAt = activityAt ?? Date.now()
 
+        // Waiting for a turn to complete makes no sense when nothing is running: the state is
+        // idle and the rollout has not grown. Holding the whole window open would just be a
+        // hand-rolled sleep, so confirm it briefly and return.
+        if (grew || state === 'running') idleSince = undefined
+        else idleSince ??= Date.now()
+        const observedNothing = idleSince !== undefined && Date.now() - idleSince >= IDLE_CONFIRM_MS
+
         if (grew && until === 'activity') break
         if (grew && until === 'message') {
           const peek = await readBytes(rollout, offset, MAX_SEGMENT_BYTES)
           if (parseRollout(peek.text).some((record) => record.kind === 'user' || record.kind === 'assistant')) break
         }
         if (until === 'turn-complete' && grew && state === 'idle' && Date.now() - (activityAt ?? Date.now()) >= settle) break
+        if (until === 'turn-complete' && observedNothing) {
+          stoppedIdle = true
+          break
+        }
 
         if (Date.now() - start >= total) break
         await new Promise((resolve) => setTimeout(resolve, POLL_MS))
@@ -1352,13 +1368,17 @@ function waitTool() {
       const idle = info.state.state === 'idle'
       const reason = cancelled
         ? 'cancelled by the caller'
-        : idle
-          ? 'turn finished'
-          : until === 'turn-complete'
-            ? 'still working'
-            : messages.length > 0
-              ? 'returned on new activity'
-              : 'timed out'
+        : stoppedIdle
+          ? 'no turn was running, so there was nothing to wait for'
+          : idle && activityAt !== undefined
+            ? 'turn finished'
+            : idle
+              ? 'nothing new happened; the session is idle'
+              : until === 'turn-complete'
+                ? 'still working'
+                : messages.length > 0
+                  ? 'returned on new activity'
+                  : 'timed out'
       const historyLine = typical
         ? `  window:  ${total} ms${cancelled ? '' : ` (from this session: recent turns run ~${Math.round(typical / 1000)}s)`}`
         : `  window:  ${total} ms (no finished turn in the read window yet, so this is the fallback)`
@@ -1382,9 +1402,11 @@ function waitTool() {
       // State the next wait from data, so callers stop hand-rolling polling loops with a
       // hardcoded deadline. The offset must travel with its segment.
       const suggestedWaitMs = suggestWait(until, typical, elapsed, idle)
-      const next = idle
-        ? `Done. Next call: fromSegment "${info.segment}", fromOffset ${segment.end}.`
-        : `Still working. Do other work now, then call codex_thread_wait again with fromSegment "${info.segment}", fromOffset ${segment.end}, timeoutMs ${suggestedWaitMs}${until === 'turn-complete' ? '.' : ', or until:"turn-complete" to wait for the end in one call.'}`
+      const next = stoppedIdle
+        ? `Nothing is running, so there is nothing to wait for. Start a turn with codex_thread_send, or inspect the session with codex_thread_read. Offsets are unchanged: fromSegment "${info.segment}", fromOffset ${segment.end}.`
+        : idle
+          ? `Done. Next call: fromSegment "${info.segment}", fromOffset ${segment.end}.`
+          : `Still working. Do other work now, then call codex_thread_wait again with fromSegment "${info.segment}", fromOffset ${segment.end}, timeoutMs ${suggestedWaitMs}${until === 'turn-complete' ? '.' : ', or until:"turn-complete" to wait for the end in one call.'}`
       return {
         text: [...header, ...body, ...activity, '', next].join('\n'),
         threadId: id,
@@ -1396,6 +1418,7 @@ function waitTool() {
         rolled,
         followedSegments: followed,
         reason,
+        stoppedIdle,
         elapsedMs: elapsed,
         windowMs: total,
         typicalTurnMs: typical,
